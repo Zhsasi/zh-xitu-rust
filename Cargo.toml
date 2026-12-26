@@ -1,0 +1,29 @@
+[package]
+name = "zh-xitu-rust"
+version = "1.3.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.8", features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = "0.15"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+bytes = "1"
+futures-util = "0.3"
+percent-encoding = "2"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

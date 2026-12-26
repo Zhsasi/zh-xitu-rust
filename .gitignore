@@ -1,0 +1,22 @@
+# Rust and Windows build outputs
+/target/
+*.exe
+*.pdb
+
+# Local credentials and application state
+.env
+.env.*
+!.env.example
+.cargo/credentials
+.cargo/credentials.toml
+ark-config.json
+api-profiles.json
+api-usage.json
+prompt-templates.json
+recent-projects.json
+state.json
+*.log
+# Local Cargo output path, registry mirror and user projects
+/.cargo/config.toml
+*.xitu
+/workspace/
