@@ -1,5 +1,6 @@
+use crate::annotate::{sanitize_marks, MarkItem};
 use crate::config::{
-    atomic_write_json, now_ms, read_json_safe, record_recent_project, truncate_chars, AppPaths,
+    atomic_write_bytes, now_ms, read_json_safe, record_recent_project, truncate_chars, AppPaths,
     APP_NAME, APP_VERSION,
 };
 use chrono::{Datelike, Local, Timelike};
@@ -55,6 +56,8 @@ pub struct ExtraRef {
     pub asset_id: String,
     pub file_name: String,
     pub mime: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<MarkItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +79,8 @@ pub struct TaskItem {
     pub file_name: String,
     pub mime: String,
     pub src_asset_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<MarkItem>,
     pub extra_refs: Vec<ExtraRef>,
     pub prompt: String,
     pub checked: bool,
@@ -136,7 +141,7 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
     let project_path = obj
         .get("projectPath")
         .and_then(|v| v.as_str())
-        .map(|s| truncate_chars(s.trim(), 500))
+        .map(|s| s.trim().to_owned())
         .unwrap_or_default();
     let project_name = obj
         .get("projectName")
@@ -158,12 +163,12 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
     let bulk_prompt = obj
         .get("bulkPrompt")
         .and_then(|v| v.as_str())
-        .map(|s| truncate_chars(s, 16000))
+        .map(|s| s.to_owned())
         .unwrap_or_default();
 
     let mut tasks = Vec::new();
     if let Some(arr) = obj.get("tasks").and_then(|v| v.as_array()) {
-        for item in arr.iter().take(500) {
+        for item in arr.iter() {
             let Some(t) = item.as_object() else {
                 continue;
             };
@@ -202,7 +207,7 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
-                        .map(|s| truncate_chars(s, 200))
+                        .map(|s| s.to_owned())
                         .unwrap_or_else(|| "参考图.png".to_string());
                     let mime = ro
                         .get("mime")
@@ -210,18 +215,20 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
                         .filter(|s| is_valid_mime(s))
                         .unwrap_or("image/png")
                         .to_string();
+                    let marks = sanitize_marks(ro.get("marks"));
                     extra_refs.push(ExtraRef {
                         id,
                         asset_id: r_asset_id,
                         file_name,
                         mime,
+                        marks,
                     });
                 }
             }
 
             let mut history = Vec::new();
             if let Some(hist) = t.get("history").and_then(|v| v.as_array()) {
-                for h in hist.iter().take(200) {
+                for h in hist.iter() {
                     let Some(ho) = h.as_object() else { continue };
                     let h_asset_id = ho
                         .get("assetId")
@@ -247,14 +254,14 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
                     let prompt = ho
                         .get("prompt")
                         .and_then(|v| v.as_str())
-                        .map(|s| truncate_chars(s, 16000))
+                        .map(|s| s.to_owned())
                         .unwrap_or_default();
                     let h_size = valid_size(ho.get("size").and_then(|v| v.as_str()));
-                    let ref_count = ho
-                        .get("refCount")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
-                        .unwrap_or(1)
-                        .clamp(1, MAX_REF_IMAGES as u64) as usize;
+                    let ref_count =
+                        ho.get("refCount")
+                            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                            .unwrap_or(1)
+                            .clamp(1, MAX_REF_IMAGES as u64) as usize;
                     let created_at = ho
                         .get("createdAt")
                         .and_then(|v| v.as_i64())
@@ -284,8 +291,8 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
             let next_version = t
                 .get("nextVersion")
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
-                .map(|v| (v as u32).max(max_ver + 1))
-                .unwrap_or(max_ver + 1);
+                .map(|v| (v as u32).max(max_ver.saturating_add(1)))
+                .unwrap_or(max_ver.saturating_add(1));
             let raw_state = t.get("state").and_then(|v| v.as_str()).unwrap_or("");
             let clean_state = if raw_state == "error" {
                 "error".to_string()
@@ -315,7 +322,7 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .map(|s| truncate_chars(s, 200))
+                .map(|s| s.to_owned())
                 .unwrap_or_else(|| "图片.png".to_string());
             let mime = t
                 .get("mime")
@@ -326,20 +333,23 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
             let prompt = t
                 .get("prompt")
                 .and_then(|v| v.as_str())
-                .map(|s| truncate_chars(s, 16000))
+                .map(|s| s.to_owned())
                 .unwrap_or_default();
             let checked = t.get("checked").and_then(|v| v.as_bool()).unwrap_or(false);
             let last_generated_prompt = t
                 .get("lastGeneratedPrompt")
                 .and_then(|v| v.as_str())
-                .map(|s| truncate_chars(s, 16000))
+                .map(|s| s.to_owned())
                 .unwrap_or_default();
             let suppress_auto_check = t
                 .get("suppressAutoCheck")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let compare_mode =
-                t.get("compareMode").and_then(|v| v.as_bool()).unwrap_or(false) && !history.is_empty();
+            let compare_mode = t
+                .get("compareMode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && !history.is_empty();
             let compare_pos = t
                 .get("comparePos")
                 .and_then(|v| v.as_f64())
@@ -347,11 +357,13 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
                 .unwrap_or(50.0)
                 .clamp(0.0, 100.0);
 
+            let marks = sanitize_marks(t.get("marks"));
             tasks.push(TaskItem {
                 id,
                 file_name,
                 mime,
                 src_asset_id,
+                marks,
                 extra_refs,
                 prompt,
                 checked,
@@ -385,33 +397,39 @@ pub fn sanitize_workspace_state(raw: &Value) -> WorkspaceState {
     }
 }
 
-pub fn filter_existing_workspace_assets(paths: &AppPaths, mut state: WorkspaceState) -> WorkspaceState {
-    let mut clean_tasks = Vec::new();
-    for mut t in state.tasks {
-        if !paths.workspace_assets_dir.join(&t.src_asset_id).exists() {
-            continue;
-        }
-        t.extra_refs
-            .retain(|r| paths.workspace_assets_dir.join(&r.asset_id).exists());
-        t.history
-            .retain(|h| paths.workspace_assets_dir.join(&h.asset_id).exists());
-        t.active_index = if t.history.is_empty() {
-            -1
-        } else {
-            t.active_index.clamp(0, (t.history.len() as i32) - 1)
-        };
-        t.compare_mode = t.compare_mode && !t.history.is_empty();
-        if t.state != "error" {
-            t.state = if t.history.is_empty() {
-                "idle".to_string()
-            } else {
-                "done".to_string()
-            };
-        }
-        clean_tasks.push(t);
+pub fn checked(raw: &Value) -> Result<WorkspaceState, String> {
+    if raw["format"] != "zh-xitu-project" || raw["version"].as_u64() != Some(1) {
+        return Err("不是受支持的 v1 .xitu 项目".into());
     }
-    state.tasks = clean_tasks;
-    state
+    let tasks = raw["tasks"].as_array().ok_or("缺少任务列表")?;
+    let mut state = sanitize_workspace_state(raw);
+    let mut ids = HashSet::new();
+    if tasks.len() != state.tasks.len() {
+        return Err("项目含无效任务或原图标识，已停止操作".into());
+    }
+    for (t, v) in state.tasks.iter_mut().zip(tasks) {
+        for (k, n) in [
+            ("history", t.history.len()),
+            ("extraRefs", t.extra_refs.len()),
+        ] {
+            if !v[k].is_null() && v[k].as_array().map(Vec::len) != Some(n) {
+                return Err(format!("{} 的历史或参考图不完整", t.file_name));
+            }
+        }
+        if !ids.insert(t.id.clone()) {
+            return Err("任务标识重复".into());
+        }
+        match v["state"].as_str() {
+            Some("queued") => t.state = "queued".into(),
+            Some("running") => {
+                t.state = "error".into();
+                t.checked = false;
+                t.msg = "上次请求结果未知，请先核对用量，未自动重发".into()
+            }
+            _ => {}
+        }
+    }
+    Ok(state)
 }
 
 pub fn collect_asset_ids(state: &WorkspaceState) -> HashSet<String> {
@@ -428,47 +446,41 @@ pub fn collect_asset_ids(state: &WorkspaceState) -> HashSet<String> {
     ids
 }
 
-pub fn gc_workspace_assets(paths: &AppPaths, keep_ids: &HashSet<String>) {
-    if let Ok(entries) = fs::read_dir(&paths.workspace_assets_dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if !keep_ids.contains(name) {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
+pub fn restore(p: &AppPaths) -> Result<WorkspaceState, String> {
+    if !p.workspace_state_path.exists() {
+        return Ok(empty_workspace_state());
+    }
+    let st =
+        checked(&read_json_safe(&p.workspace_state_path).ok_or("暂存文件损坏，未覆盖原文件")?)?;
+    for id in collect_asset_ids(&st) {
+        if !p.workspace_assets_dir.join(&id).is_file() {
+            return Err(format!("暂存缺少资源 {id}"));
         }
     }
+    Ok(st)
 }
-
-pub fn read_workspace_state(paths: &AppPaths) -> WorkspaceState {
-    let Some(parsed) = read_json_safe(&paths.workspace_state_path) else {
-        return empty_workspace_state();
-    };
-    filter_existing_workspace_assets(paths, sanitize_workspace_state(&parsed))
-}
-
-pub fn write_workspace_state(
-    paths: &AppPaths,
-    mut state: WorkspaceState,
-    gc: bool,
-) -> Result<WorkspaceState, String> {
-    state.updated_at = now_ms();
-    fs::create_dir_all(&paths.workspace_assets_dir)
-        .map_err(|e| format!("创建工作区目录失败：{}", e))?;
-    atomic_write_json(&paths.workspace_state_path, &state)?;
-    if gc {
-        gc_workspace_assets(paths, &collect_asset_ids(&state));
+// Only list files owned by this app. Never traverse or remove external files or directories.
+pub fn unused_files(p: &AppPaths, st: &WorkspaceState) -> Result<Vec<PathBuf>, String> {
+    let keep = collect_asset_ids(st);
+    let mut files = vec![];
+    for f in fs::read_dir(&p.workspace_assets_dir).map_err(|e| e.to_string())? {
+        let f = f.map_err(|e| e.to_string())?;
+        let name = f.file_name().to_string_lossy().into_owned();
+        if f.file_type().map_err(|e| e.to_string())?.is_file()
+            && is_valid_asset_id(&name)
+            && !keep.contains(&name)
+            && name
+                .split_once('.')
+                .is_some_and(|(stem, _)| Uuid::parse_str(stem).is_ok())
+        {
+            files.push(f.path())
+        }
     }
-    Ok(state)
+    Ok(files)
 }
-
-pub fn reset_workspace(paths: &AppPaths) -> Result<WorkspaceState, String> {
-    let empty = empty_workspace_state();
-    fs::create_dir_all(&paths.workspace_assets_dir)
-        .map_err(|e| format!("创建工作区目录失败：{}", e))?;
-    atomic_write_json(&paths.workspace_state_path, &empty)?;
-    gc_workspace_assets(paths, &HashSet::new());
-    Ok(empty)
+pub fn persist(p: &AppPaths, st: &WorkspaceState) -> Result<(), String> {
+    let bytes = serde_json::to_vec(st).map_err(|e| format!("序列化暂存失败：{e}"))?;
+    atomic_write_bytes(&p.workspace_state_path, &bytes)
 }
 
 fn current_zip_datetime() -> DateTime {
@@ -489,7 +501,7 @@ pub fn save_project_to_file(
     state_input: &Value,
     target_path: &Path,
 ) -> Result<(WorkspaceState, u64), String> {
-    let mut clean = sanitize_workspace_state(state_input);
+    let mut clean = checked(state_input)?;
     let abs_path = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
@@ -506,9 +518,15 @@ pub fn save_project_to_file(
     let saved_at = now_ms();
     let asset_ids: Vec<String> = collect_asset_ids(&clean).into_iter().collect();
 
+    let mut total_bytes = 0u64;
     for id in &asset_ids {
         let p = paths.workspace_assets_dir.join(id);
-        if !p.exists() {
+        let n = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(n);
+        if n > 128 << 20 || total_bytes > 64 << 30 {
+            return Err("项目超过读取上限，请分拆项目".into());
+        }
+        if n == 0 || !p.is_file() {
             return Err("部分图片资源尚未同步完成，请稍后重试保存。".to_string());
         }
     }
@@ -524,9 +542,12 @@ pub fn save_project_to_file(
         "bulkPrompt": clean.bulk_prompt,
         "tasks": clean.tasks,
     });
-    let meta_bytes = serde_json::to_vec_pretty(&project_meta)
-        .map_err(|e| format!("序列化项目配置失败：{}", e))?;
+    let meta_bytes =
+        serde_json::to_vec(&project_meta).map_err(|e| format!("序列化项目配置失败：{}", e))?;
 
+    if meta_bytes.len() > 128 * 1024 * 1024 {
+        return Err("项目元数据超过 128 MiB，请拆分项目".into());
+    }
     if let Some(parent) = abs_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建保存目录失败：{}", e))?;
     }
@@ -562,10 +583,17 @@ pub fn save_project_to_file(
             let mut f = File::open(&src).map_err(|e| format!("读取资源 {} 失败：{}", id, e))?;
             zip.start_file(format!("assets/{}", id), asset_opts)
                 .map_err(|e| format!("打包资源 {} 失败：{}", id, e))?;
-            std::io::copy(&mut f, &mut zip).map_err(|e| format!("写入资源 {} 失败：{}", id, e))?;
+            let expected = f.metadata().map_err(|e| e.to_string())?.len();
+            let copied = std::io::copy(&mut f, &mut zip)
+                .map_err(|e| format!("写入资源 {} 失败：{}", id, e))?;
+            if copied == 0 || copied != expected {
+                return Err(format!("资源 {id} 读取不完整"));
+            }
         }
 
-        zip.finish().map_err(|e| format!("完成项目打包失败：{}", e))?;
+        zip.finish()
+            .and_then(|f| Ok(f.sync_all()?))
+            .map_err(|e| format!("完成项目打包失败：{}", e))?;
         Ok(())
     })();
 
@@ -574,14 +602,10 @@ pub fn save_project_to_file(
         return Err(e);
     }
 
-    if fs::rename(&tmp_path, &abs_path).is_err() {
-        fs::copy(&tmp_path, &abs_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("保存项目文件失败：{}", e)
-        })?;
+    if let Err(e) = fs::rename(&tmp_path, &abs_path) {
         let _ = fs::remove_file(&tmp_path);
+        return Err(format!("无法替换项目，原文件未改动：{e}"));
     }
-
     let file_size = fs::metadata(&abs_path).map(|m| m.len()).unwrap_or(0);
     let abs_str = abs_path.to_string_lossy().to_string();
     clean.project_path = abs_str.clone();
@@ -589,7 +613,7 @@ pub fn save_project_to_file(
     clean.dirty = false;
     clean.saved_at = saved_at;
 
-    let updated = write_workspace_state(paths, clean, true)?;
+    let updated = clean;
     let result_count: usize = updated.tasks.iter().map(|t| t.history.len()).sum();
     record_recent_project(
         paths,
@@ -608,14 +632,19 @@ pub fn load_project_from_zip(
     fallback_name: &str,
 ) -> Result<WorkspaceState, String> {
     let file = File::open(zip_path).map_err(|_| "无法打开项目文件。".to_string())?;
-    let mut archive = ZipArchive::new(file).map_err(|_| "不是有效的 .xitu 项目文件。".to_string())?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|_| "不是有效的 .xitu 项目文件。".to_string())?;
 
     let mut meta_str = String::new();
     {
-        let mut entry = archive
+        let entry = archive
             .by_name("project.json")
             .map_err(|_| "项目文件缺少 project.json，无法读取。".to_string())?;
+        if entry.size() > 128 * 1024 * 1024 {
+            return Err("项目元数据过大".into());
+        }
         entry
+            .take(128 * 1024 * 1024 + 1)
             .read_to_string(&mut meta_str)
             .map_err(|_| "读取 project.json 失败。".to_string())?;
     }
@@ -668,42 +697,51 @@ pub fn load_project_from_zip(
         obj.insert("dirty".to_string(), Value::Bool(false));
     }
 
-    let clean = sanitize_workspace_state(&parsed);
+    let mut clean = checked(&parsed)?;
     let asset_ids: Vec<String> = collect_asset_ids(&clean).into_iter().collect();
 
-    let stage_dir = paths
-        .workspace_dir
-        .join(format!("stage-{}-{}", std::process::id(), now_ms()));
-    fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时解压目录失败：{}", e))?;
-
-    let extract_res: Result<(), String> = (|| {
+    // Fresh IDs prevent overwriting the current project if opening another one fails.
+    let mut names = std::collections::HashMap::new();
+    fs::create_dir_all(&paths.workspace_assets_dir).map_err(|e| e.to_string())?;
+    let extracted = (|| -> Result<(), String> {
+        let mut total = 0u64;
         for id in &asset_ids {
-            let entry_name = format!("assets/{}", id);
             let mut entry = archive
-                .by_name(&entry_name)
-                .map_err(|_| format!("项目文件缺少图片资源：{}", id))?;
-            let mut out = File::create(stage_dir.join(id))
-                .map_err(|e| format!("解压图片资源 {} 失败：{}", id, e))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("写入图片资源 {} 失败：{}", id, e))?;
-        }
-        fs::create_dir_all(&paths.workspace_assets_dir)
-            .map_err(|e| format!("创建工作区资源目录失败：{}", e))?;
-        for id in &asset_ids {
-            let src = stage_dir.join(id);
-            let dst = paths.workspace_assets_dir.join(id);
-            if fs::rename(&src, &dst).is_err() {
-                fs::copy(&src, &dst).map_err(|e| format!("移动资源 {} 失败：{}", id, e))?;
-                let _ = fs::remove_file(&src);
+                .by_name(&format!("assets/{id}"))
+                .map_err(|_| format!("项目缺少图片：{id}"))?;
+            let n = entry.size();
+            total = total.saturating_add(n);
+            if n == 0 || n > 128 * 1024 * 1024 || total > 64 * 1024 * 1024 * 1024 {
+                return Err("项目资源大小异常，已停止打开".into());
+            }
+            let new = format!("{}.{}", Uuid::new_v4(), id.rsplit_once('.').unwrap().1);
+            let mut file = File::create_new(paths.workspace_assets_dir.join(&new))
+                .map_err(|e| e.to_string())?;
+            names.insert(id.clone(), new);
+            if std::io::copy(&mut (&mut entry).take(n + 1), &mut file).map_err(|e| e.to_string())?
+                != n
+            {
+                return Err("资源长度异常".into());
             }
         }
         Ok(())
     })();
-
-    let _ = fs::remove_dir_all(&stage_dir);
-    extract_res?;
-
-    let restored = write_workspace_state(paths, clean, true)?;
+    if let Err(e) = extracted {
+        for id in names.values() {
+            let _ = fs::remove_file(paths.workspace_assets_dir.join(id));
+        }
+        return Err(e);
+    }
+    for t in &mut clean.tasks {
+        t.src_asset_id = names[&t.src_asset_id].clone();
+        for r in &mut t.extra_refs {
+            r.asset_id = names[&r.asset_id].clone()
+        }
+        for h in &mut t.history {
+            h.asset_id = names[&h.asset_id].clone()
+        }
+    }
+    let restored = clean;
     if let Some(ref p) = bind_abs {
         let result_count: usize = restored.tasks.iter().map(|t| t.history.len()).sum();
         record_recent_project(

@@ -7,72 +7,44 @@ use uuid::Uuid;
 
 pub const APP_NAME: &str = "ZH洗图工具";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SIBLING_NAME: &str = "ZH图片工具";
-pub const LEGACY_NAME: &str = "洗图工具";
-
-pub const DEFAULT_ARK_ENDPOINT: &str = "https://ark.cn-beijing.volces.com/api/v3/images/generations";
+pub const DEFAULT_ARK_ENDPOINT: &str =
+    "https://ark.cn-beijing.volces.com/api/v3/images/generations";
 pub const DEFAULT_MODEL: &str = "doubao-seedream-5-5-261028";
-pub const DEFAULT_TIMEOUT_SEC: u64 = 240;
+pub const DEFAULT_TIMEOUT_SEC: u64 = 300;
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
-    pub exe_dir: PathBuf,
-    pub config_path: PathBuf,
-    pub sibling_config_path: PathBuf,
-    pub legacy_config_path: PathBuf,
     pub profiles_path: PathBuf,
     pub usage_path: PathBuf,
     pub templates_path: PathBuf,
-    pub sibling_templates_path: PathBuf,
     pub recent_projects_path: PathBuf,
-    pub workspace_dir: PathBuf,
+
     pub workspace_assets_dir: PathBuf,
     pub workspace_state_path: PathBuf,
-    pub marker_path: PathBuf,
 }
-
 impl AppPaths {
     pub fn resolve() -> Self {
-        let app_data_root = std::env::var("APPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .or_else(|| std::env::var("USERPROFILE").ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."));
-
-        let data_dir = std::env::var("ZHXITU_DATA_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| app_data_root.join(APP_NAME));
-
-        let sibling_data_dir = app_data_root.join(SIBLING_NAME);
-        let legacy_data_dir = app_data_root.join(LEGACY_NAME);
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-
+            .unwrap_or_else(std::env::temp_dir);
+        Self::at(
+            std::env::var_os("ZHXITU_NATIVE_DATA_DIR")
+                .filter(|x| !x.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| base.join("ZH洗图工具-Native")),
+        )
+    }
+    pub fn at(data_dir: PathBuf) -> Self {
         let workspace_dir = data_dir.join("workspace");
-        let workspace_assets_dir = workspace_dir.join("assets");
-        let workspace_state_path = workspace_dir.join("state.json");
-
         Self {
-            config_path: data_dir.join("ark-config.json"),
-            sibling_config_path: sibling_data_dir.join("ark-config.json"),
-            legacy_config_path: legacy_data_dir.join("ark-config.json"),
-            profiles_path: data_dir.join("api-profiles.json"),
+            profiles_path: data_dir.join("api-profiles.dpapi"),
             usage_path: data_dir.join("api-usage.json"),
             templates_path: data_dir.join("prompt-templates.json"),
-            sibling_templates_path: sibling_data_dir.join("prompt-templates.json"),
             recent_projects_path: data_dir.join("recent-projects.json"),
-            marker_path: data_dir.join("shortcut-created"),
+            workspace_assets_dir: workspace_dir.join("assets"),
+            workspace_state_path: workspace_dir.join("state.json"),
             data_dir,
-            exe_dir,
-            workspace_dir,
-            workspace_assets_dir,
-            workspace_state_path,
         }
     }
 }
@@ -88,16 +60,18 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{}", e))?;
     }
-    let tmp = path.with_file_name(format!(
-        "{}.{}.{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp"),
-        std::process::id(),
-        now_ms()
-    ));
-    fs::write(&tmp, data).map_err(|e| format!("写入临时文件失败：{}", e))?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, data).map_err(|e| format!("写入文件失败：{}", e))?;
+    let tmp = path.with_file_name(format!("{}.tmp", Uuid::new_v4()));
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create_new(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
+        return Err(format!("写入 {} 失败，原文件已保留：{e}", path.display()));
     }
     Ok(())
 }
@@ -120,7 +94,7 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-// ---------- API 配置管理（多配置 + 自动继承旧版 ark-config.json）----------
+// ---------- API 配置管理（多配置，旧版配置仅手动导入）----------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,41 +127,6 @@ pub struct ApiProfilesStore {
     pub updated_at: i64,
 }
 
-pub fn mask_api_key(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
-    let len = chars.len();
-    if len == 0 {
-        return String::new();
-    }
-    if len <= 8 {
-        return "••••••••".to_string();
-    }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[len - 4..].iter().collect();
-    format!("{}••••{}", head, tail)
-}
-
-fn read_legacy_key_from(path: &Path) -> String {
-    read_json_safe(path)
-        .and_then(|v| v.get("ARK_API_KEY").and_then(|k| k.as_str()).map(|s| s.trim().to_string()))
-        .unwrap_or_default()
-}
-
-pub fn read_legacy_key(paths: &AppPaths) -> String {
-    for p in [
-        &paths.config_path,
-        &paths.sibling_config_path,
-        &paths.legacy_config_path,
-        &paths.exe_dir.join("ark-config.json"),
-    ] {
-        let k = read_legacy_key_from(p);
-        if !k.is_empty() {
-            return k;
-        }
-    }
-    String::new()
-}
-
 pub fn normalize_endpoint(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -200,7 +139,7 @@ pub fn sanitize_profiles(raw_profiles: &Value, raw_active_id: Option<&str>) -> A
     let now = now_ms();
     let mut profiles = Vec::new();
     if let Some(arr) = raw_profiles.as_array() {
-        for (idx, item) in arr.iter().take(100).enumerate() {
+        for (idx, item) in arr.iter().enumerate() {
             let Some(obj) = item.as_object() else {
                 continue;
             };
@@ -210,7 +149,9 @@ pub fn sanitize_profiles(raw_profiles: &Value, raw_active_id: Option<&str>) -> A
                 .map(|s| truncate_chars(s.trim(), 512))
                 .unwrap_or_default();
             let endpoint = normalize_endpoint(
-                obj.get("endpoint").and_then(|v| v.as_str()).unwrap_or(DEFAULT_ARK_ENDPOINT),
+                obj.get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(DEFAULT_ARK_ENDPOINT),
             );
             let model = obj
                 .get("model")
@@ -316,127 +257,82 @@ pub fn sanitize_profiles(raw_profiles: &Value, raw_active_id: Option<&str>) -> A
     }
 }
 
+// Current-user DPAPI; never mirror credentials into a plaintext legacy file.
+fn dpapi(input: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    let src = CRYPT_INTEGER_BLOB {
+        cbData: input.len().try_into().map_err(|_| "配置过大")?,
+        pbData: input.as_ptr() as *mut u8,
+    };
+    let mut dst = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    // Input remains alive across the synchronous call; DPAPI allocates dst via LocalAlloc.
+    unsafe {
+        let ok = if seal {
+            CryptProtectData(
+                &src,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut dst,
+            )
+        } else {
+            CryptUnprotectData(
+                &src,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut dst,
+            )
+        };
+        if ok == 0 || dst.pbData.is_null() {
+            return Err(format!(
+                "Windows 凭据操作失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let bytes = std::slice::from_raw_parts(dst.pbData, dst.cbData as usize).to_vec();
+        LocalFree(dst.pbData.cast());
+        Ok(bytes)
+    }
+}
+pub fn try_load(paths: &AppPaths) -> Result<ApiProfilesStore, String> {
+    if !paths.profiles_path.exists() {
+        return Ok(sanitize_profiles(&Value::Null, None));
+    }
+    let raw = fs::read(&paths.profiles_path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&dpapi(&raw, false)?).map_err(|e| e.to_string())
+}
 pub fn load_api_profiles(paths: &AppPaths) -> ApiProfilesStore {
-    if let Some(parsed) = read_json_safe(&paths.profiles_path) {
-        let active = parsed.get("activeProfileId").and_then(|v| v.as_str());
-        let list = parsed.get("profiles").unwrap_or(&Value::Null);
-        let store = sanitize_profiles(list, active);
-        if !store.profiles.is_empty() {
-            return store;
-        }
-    }
-
-    // 首次升级或尚未建立 api-profiles.json 时，自动兼容继承旧版 ark-config.json
-    let legacy_key = read_legacy_key(paths);
-    if !legacy_key.is_empty() {
-        let now = now_ms();
-        let profile = ApiProfile {
-            id: "default-ark".to_string(),
-            name: "默认 · 火山方舟 Seedream".to_string(),
-            endpoint: DEFAULT_ARK_ENDPOINT.to_string(),
-            api_key: legacy_key,
-            model: DEFAULT_MODEL.to_string(),
-            timeout_sec: DEFAULT_TIMEOUT_SEC,
-            watermark: false,
-            remark: "自动继承本机已有配置".to_string(),
-            volc_ak: String::new(),
-            volc_sk: String::new(),
-            unit_price: 0.0,
-            budget_limit: 0.0,
-            updated_at: now,
-        };
-        let store = ApiProfilesStore {
-            version: 1,
-            active_profile_id: profile.id.clone(),
-            profiles: vec![profile],
-            updated_at: now,
-        };
-        let _ = save_api_profiles(paths, &store);
-        return store;
-    }
-
-    ApiProfilesStore {
-        version: 1,
-        active_profile_id: String::new(),
-        profiles: Vec::new(),
-        updated_at: now_ms(),
-    }
+    try_load(paths).unwrap_or_else(|_| sanitize_profiles(&Value::Null, None))
 }
-
 pub fn save_api_profiles(paths: &AppPaths, store: &ApiProfilesStore) -> Result<(), String> {
-    atomic_write_json(&paths.profiles_path, store)?;
-    // 同步当前启用的 Key 到本程序自己的 ark-config.json，保持向后兼容（不修改兄弟工具目录）
-    if let Some(active) = get_active_profile(store) {
-        if !active.api_key.is_empty() {
-            let _ = atomic_write_json(&paths.config_path, &json!({ "ARK_API_KEY": active.api_key }));
-        }
-    } else {
-        let _ = fs::remove_file(&paths.config_path);
-    }
-    Ok(())
+    let raw = serde_json::to_vec(store).map_err(|e| e.to_string())?;
+    atomic_write_bytes(&paths.profiles_path, &dpapi(&raw, true)?)
 }
-
 pub fn get_active_profile(store: &ApiProfilesStore) -> Option<&ApiProfile> {
     if !store.active_profile_id.is_empty() {
-        if let Some(p) = store.profiles.iter().find(|p| p.id == store.active_profile_id) {
+        if let Some(p) = store
+            .profiles
+            .iter()
+            .find(|p| p.id == store.active_profile_id)
+        {
             return Some(p);
         }
     }
     store.profiles.first()
 }
 
-pub fn active_profile_has_key(store: &ApiProfilesStore) -> bool {
-    get_active_profile(store)
-        .map(|p| !p.api_key.trim().is_empty())
-        .unwrap_or(false)
-}
-
 pub fn profile_has_volc_creds(p: &ApiProfile) -> bool {
     !p.volc_ak.trim().is_empty() && !p.volc_sk.trim().is_empty()
 }
-
-pub fn profiles_to_client_json(store: &ApiProfilesStore) -> Value {
-    let active = get_active_profile(store);
-    let profiles_json: Vec<Value> = store
-        .profiles
-        .iter()
-        .map(|p| {
-            json!({
-                "id": p.id,
-                "name": p.name,
-                "endpoint": p.endpoint,
-                "apiKey": p.api_key,
-                "apiKeyMasked": mask_api_key(&p.api_key),
-                "hasKey": !p.api_key.trim().is_empty(),
-                "model": p.model,
-                "timeoutSec": p.timeout_sec,
-                "watermark": p.watermark,
-                "remark": p.remark,
-                "volcAk": p.volc_ak,
-                "volcSk": p.volc_sk,
-                "volcAkMasked": mask_api_key(&p.volc_ak),
-                "volcSkMasked": mask_api_key(&p.volc_sk),
-                "hasVolcCreds": profile_has_volc_creds(p),
-                "unitPrice": p.unit_price,
-                "budgetLimit": p.budget_limit,
-                "updatedAt": p.updated_at,
-            })
-        })
-        .collect();
-
-    json!({
-        "activeProfileId": store.active_profile_id,
-        "profiles": profiles_json,
-        "configKeyAvailable": active_profile_has_key(store),
-        "activeProfileName": active.map(|p| p.name.as_str()).unwrap_or(""),
-        "activeModel": active.map(|p| p.model.as_str()).unwrap_or(""),
-        "activeEndpoint": active.map(|p| p.endpoint.as_str()).unwrap_or(""),
-        "activeHasVolcCreds": active.map(profile_has_volc_creds).unwrap_or(false),
-        "profileCount": store.profiles.len(),
-    })
-}
-
-// ---------- 提示词模板持久化 ----------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -455,14 +351,14 @@ pub fn sanitize_templates(list: &Value) -> Option<Vec<PromptTemplate>> {
     let arr = list.as_array()?;
     let now = now_ms();
     let mut out = Vec::new();
-    for raw in arr.iter().take(500) {
+    for raw in arr.iter() {
         let Some(obj) = raw.as_object() else {
             continue;
         };
         let content = obj
             .get("content")
             .and_then(|v| v.as_str())
-            .map(|s| truncate_chars(s.trim(), 8000))
+            .map(|s| s.trim().to_owned())
             .unwrap_or_default();
         if content.is_empty() {
             continue;
@@ -510,16 +406,7 @@ pub fn sanitize_templates(list: &Value) -> Option<Vec<PromptTemplate>> {
 }
 
 pub fn read_templates_file(paths: &AppPaths) -> Value {
-    let src = if paths.templates_path.exists() {
-        Some(&paths.templates_path)
-    } else if paths.sibling_templates_path.exists() {
-        Some(&paths.sibling_templates_path)
-    } else {
-        None
-    };
-    let Some(src) = src else {
-        return json!({ "exists": false, "templates": [] });
-    };
+    let src = &paths.templates_path;
     let Some(parsed) = read_json_safe(src) else {
         return json!({ "exists": false, "templates": [] });
     };
@@ -609,7 +496,11 @@ pub fn record_recent_project(
                 return None;
             }
             Some(RecentProjectEntry {
-                name: v.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                name: v
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 path: p,
                 saved_at: v.get("savedAt").and_then(|n| n.as_i64()).unwrap_or(0),
                 task_count: v.get("taskCount").and_then(|n| n.as_u64()).unwrap_or(0) as usize,
@@ -656,7 +547,11 @@ pub fn clear_recent_projects(paths: &AppPaths, remove_path: &str) {
                 return None;
             }
             Some(RecentProjectEntry {
-                name: v.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                name: v
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 path: p,
                 saved_at: v.get("savedAt").and_then(|n| n.as_i64()).unwrap_or(0),
                 task_count: v.get("taskCount").and_then(|n| n.as_u64()).unwrap_or(0) as usize,

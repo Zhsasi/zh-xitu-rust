@@ -139,10 +139,7 @@ pub fn record_generation_usage(paths: &AppPaths, mut record: UsageRecord) {
     let mut store = load_usage_store_unlocked(paths);
     record.estimated_cost = round4(record.estimated_cost.max(0.0));
 
-    let entry = store
-        .totals
-        .entry(record.profile_id.clone())
-        .or_default();
+    let entry = store.totals.entry(record.profile_id.clone()).or_default();
     entry.total_requests = entry.total_requests.saturating_add(1);
     if record.ok {
         entry.success_requests = entry.success_requests.saturating_add(1);
@@ -312,7 +309,9 @@ pub fn build_usage_summary(
         };
 
         let remaining_budget = if p.budget_limit > 0.0 {
-            Some(round2((p.budget_limit - total.total_estimated_cost).max(0.0)))
+            Some(round2(
+                (p.budget_limit - total.total_estimated_cost).max(0.0),
+            ))
         } else {
             None
         };
@@ -352,7 +351,9 @@ pub fn build_usage_summary(
         );
     }
 
-    let filter = filter_profile_id.map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "all");
+    let filter = filter_profile_id
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "all");
     let recent_records: Vec<&UsageRecord> = store
         .records
         .iter()
@@ -532,9 +533,7 @@ async fn call_volc_billing_get(
 }
 
 fn format_volc_error(status: u16, parsed: &Value, ak: &str, sk: &str) -> String {
-    let err_obj = parsed
-        .get("ResponseMetadata")
-        .and_then(|m| m.get("Error"));
+    let err_obj = parsed.get("ResponseMetadata").and_then(|m| m.get("Error"));
     let code = err_obj
         .and_then(|e| e.get("Code"))
         .and_then(|v| v.as_str())
@@ -657,21 +656,14 @@ async fn fetch_volc_month_bill_best_effort(
     (period, ark_str, total_str)
 }
 
-pub async fn query_volc_balance(
-    client: &reqwest::Client,
-    paths: &AppPaths,
-    body: &Value,
-) -> Value {
+pub async fn query_volc_balance(client: &reqwest::Client, paths: &AppPaths, body: &Value) -> Value {
     let raw_profile_id = body
         .get("profileId")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    let force = body
-        .get("force")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     let custom_ak = body
         .get("volcAk")
         .and_then(|v| v.as_str())
@@ -785,19 +777,35 @@ pub async fn query_volc_balance(
     let result = parsed.get("Result").unwrap_or(&Value::Null);
     let available = {
         let s = json_val_to_string(result.get("AvailableBalance"));
-        if s.is_empty() { "0.00".to_string() } else { s }
+        if s.is_empty() {
+            "0.00".to_string()
+        } else {
+            s
+        }
     };
     let cash = {
         let s = json_val_to_string(result.get("CashBalance"));
-        if s.is_empty() { "0.00".to_string() } else { s }
+        if s.is_empty() {
+            "0.00".to_string()
+        } else {
+            s
+        }
     };
     let credit = {
         let s = json_val_to_string(result.get("CreditLimit"));
-        if s.is_empty() { "0.00".to_string() } else { s }
+        if s.is_empty() {
+            "0.00".to_string()
+        } else {
+            s
+        }
     };
     let freeze = {
         let s = json_val_to_string(result.get("FreezeAmount"));
-        if s.is_empty() { "0.00".to_string() } else { s }
+        if s.is_empty() {
+            "0.00".to_string()
+        } else {
+            s
+        }
     };
     let arrears = {
         let s = json_val_to_string(
@@ -805,11 +813,19 @@ pub async fn query_volc_balance(
                 .get("ArrearsBalance")
                 .or_else(|| result.get("ArrearsAmount")),
         );
-        if s.is_empty() { "0.00".to_string() } else { s }
+        if s.is_empty() {
+            "0.00".to_string()
+        } else {
+            s
+        }
     };
     let currency = {
         let s = json_val_to_string(result.get("Currency"));
-        if s.is_empty() { "CNY".to_string() } else { s }
+        if s.is_empty() {
+            "CNY".to_string()
+        } else {
+            s
+        }
     };
     let account_id = json_val_to_string(result.get("AccountID"));
 
